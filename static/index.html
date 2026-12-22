@@ -1,0 +1,165 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Dino Agent</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 20px; background: #fafafa; color: #222; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  canvas { background: #fff; border: 1px solid #ddd; border-radius: 6px; display: block; }
+  #stats { margin: 8px 0 16px; font-size: 13px; color: #555; }
+  #stats b { color: #222; }
+  .cols { display: grid; grid-template-columns: 1fr 1.4fr; gap: 16px; }
+  .panel { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 10px; height: 340px; overflow-y: auto; }
+  .panel h2 { font-size: 14px; margin: 0 0 8px; }
+  .msg { margin: 6px 0; font-size: 14px; }
+  .msg.user { color: #0550ae; }
+  .msg.agent { color: #1a7f37; }
+  .msg.error { color: #cf222e; }
+  .log { font-family: ui-monospace, Menlo, monospace; font-size: 12px; margin: 3px 0; white-space: pre-wrap; word-break: break-all; }
+  .log .t { color: #999; }
+  .log.call { color: #0550ae; }
+  .log.result { color: #1a7f37; }
+  .log.llm { color: #8250df; }
+  .log.info { color: #666; }
+  details summary { cursor: pointer; }
+  form { display: flex; gap: 8px; margin-top: 12px; }
+  input { flex: 1; padding: 8px 10px; font-size: 14px; border: 1px solid #ccc; border-radius: 6px; }
+  button { padding: 8px 16px; font-size: 14px; border: 0; border-radius: 6px; background: #1f6feb; color: #fff; cursor: pointer; }
+  button:disabled { background: #999; }
+</style>
+</head>
+<body>
+<h1>🦖 Dino Agent</h1>
+<canvas id="game" width="800" height="200"></canvas>
+<div id="stats">
+  Status: <b id="s-status">idle</b> · Tick: <b id="s-tick">0</b> · Speed: <b id="s-speed">0</b> px/s ·
+  LLM calls: <b id="s-llm">0</b> · Tool calls: <b id="s-tools">0</b>
+</div>
+<div class="cols">
+  <div class="panel" id="chat"><h2>Chat</h2></div>
+  <div class="panel" id="logs"><h2>Agent tool calls</h2></div>
+</div>
+<form id="form">
+  <input id="input" placeholder='Type "start"' autofocus>
+  <button id="send">Send</button>
+</form>
+
+<script>
+const canvas = document.getElementById("game"), ctx = canvas.getContext("2d");
+const GROUND = 170;
+const $ = id => document.getElementById(id);
+let t0 = 0, llmCalls = 0, toolCalls = 0;
+
+function draw(s) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#999"; ctx.beginPath(); ctx.moveTo(0, GROUND); ctx.lineTo(canvas.width, GROUND); ctx.stroke();
+  if (!s) return;
+  const d = s.dino;
+  ctx.fillStyle = s.status === "lost" ? "#cf222e" : "#535353";
+  ctx.fillRect(d.x, GROUND - d.y - d.h, d.w, d.h);
+  for (const o of s.obstacles) {
+    ctx.fillStyle = o.type === "cactus" ? "#2e7d32" : "#8d6e63";
+    ctx.fillRect(o.x, GROUND - o.y - o.h, o.w, o.h);
+  }
+  ctx.fillStyle = "#555"; ctx.font = "13px ui-monospace, Menlo, monospace";
+  ctx.fillText(`tick ${s.tick}`, canvas.width - 90, 20);
+  if (s.status === "won" || s.status === "lost") {
+    ctx.font = "bold 24px sans-serif"; ctx.fillStyle = s.status === "won" ? "#1a7f37" : "#cf222e";
+    ctx.fillText(s.status === "won" ? "YOU WON" : "GAME OVER", canvas.width / 2 - 70, 80);
+  }
+  $("s-status").textContent = s.status; $("s-tick").textContent = s.tick; $("s-speed").textContent = s.speed;
+}
+
+function addMsg(cls, text) {
+  const el = document.createElement("div"); el.className = "msg " + cls; el.textContent = text;
+  $("chat").appendChild(el); $("chat").scrollTop = 1e9;
+}
+
+function addLog(cls, text, detail) {
+  const el = document.createElement("div"); el.className = "log " + cls;
+  const t = `<span class="t">${((performance.now() - t0) / 1000).toFixed(2)}s</span> `;
+  if (detail && detail.length > 140) {
+    el.innerHTML = `${t}<details><summary></summary><div></div></details>`;
+    el.querySelector("summary").textContent = text + " " + detail.slice(0, 120) + "…";
+    el.querySelector("div").textContent = detail;
+  } else {
+    el.innerHTML = t; el.appendChild(document.createTextNode(text + (detail ? " " + detail : "")));
+  }
+  $("logs").appendChild(el); $("logs").scrollTop = 1e9;
+}
+
+function handle(e) {
+  switch (e.type) {
+    case "state": draw(e.state); break;
+    case "tool_call":
+      toolCalls++; $("s-tools").textContent = toolCalls;
+      addLog("call", `→ ${e.name}`, JSON.stringify(e.args)); break;
+    case "tool_result": addLog("result", `← ${e.name} [${e.ms} ms]`, e.result); break;
+    case "llm":
+      llmCalls++; $("s-llm").textContent = llmCalls;
+      addLog("llm", `LLM step ${e.step} [${e.ms} ms] → ${e.tool_calls.length ? e.tool_calls.join(", ") : "final answer"}`); break;
+    case "info": addLog("info", e.text); break;
+    case "reply": addMsg("agent", "Agent: " + e.text); break;
+    case "error": addMsg("error", "Error: " + e.text); break;
+  }
+}
+
+$("form").onsubmit = async ev => {
+  ev.preventDefault();
+  const message = $("input").value.trim(); if (!message) return;
+  $("input").value = ""; $("send").disabled = true; busy = true;
+  addMsg("user", "You: " + message);
+  t0 = performance.now(); llmCalls = 0; toolCalls = 0;
+  $("s-llm").textContent = 0; $("s-tools").textContent = 0;
+  try {
+    const res = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }) });
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n"); buf = lines.pop();
+      for (const line of lines) if (line) handle(JSON.parse(line));
+    }
+  } catch (err) { addMsg("error", "Error: " + err); }
+  $("send").disabled = false; busy = false; $("input").focus();
+};
+
+// Games played by an external agent (Copilot chat) through its own MCP server, which publishes to /live.
+let busy = false, liveRun = null, liveSeen = 0, liveDone = false;
+async function pollLive() {
+  if (!busy) {
+    try {
+      const d = await (await fetch("/live")).json();
+      if (d.run) {
+        if (d.run !== liveRun) {
+          liveRun = d.run; liveSeen = 0; liveDone = false; t0 = performance.now();
+          $("logs").querySelectorAll(".log").forEach(el => el.remove());
+          toolCalls = 0; $("s-tools").textContent = 0; $("s-llm").textContent = "in Copilot chat";
+          addMsg("agent", `Copilot chat agent started game #${d.run}`);
+          addLog("info", "source: Copilot chat agent (LLM) → MCP server → engine");
+        }
+        for (const c of d.calls.slice(liveSeen)) {
+          toolCalls++; $("s-tools").textContent = toolCalls;
+          addLog("call", `→ ${c.name}`, c.args);
+          addLog("result", `← ${c.name} [${c.ms} ms]`, c.result);
+        }
+        liveSeen = d.calls.length;
+        if (d.state) {
+          draw(d.state);
+          if (!liveDone && (d.state.status === "won" || d.state.status === "lost")) {
+            liveDone = true;
+            addMsg("agent", `Game #${d.run} ${d.state.status} at tick ${d.state.tick}`);
+          }
+        }
+      }
+    } catch (err) {}
+  }
+  setTimeout(pollLive, 40);
+}
+pollLive();
+draw(null);
+</script>
+</body>
+</html>

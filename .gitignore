@@ -1,0 +1,6 @@
+.venv/
+.idea/
+__pycache__/
+.pytest_cache/
+.live.json
+.live.json.tmp
